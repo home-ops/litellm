@@ -1,0 +1,131 @@
+# yamllint disable rule:line-length
+name: Build and publish LiteLLM fix
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - README.md
+      - renovate.json
+      - scripts/**
+      - tests/**
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run patcher tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive immutable image tag
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^FROM ghcr\.io\/berriai\/litellm-non_root:([^@ ]+)@sha256:.*/\1/p' Dockerfile)"
+          if [[ -z "$version" || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Could not derive the pinned LiteLLM version or source revision' >&2
+            exit 1
+          fi
+          tag="${version}-copilot-bridge-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Derived invalid Docker tag: ${tag}" >&2
+            exit 1
+          fi
+          image_ref="ghcr.io/home-ops/litellm:${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${image_ref}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+
+      - name: Build local image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.image.outputs.image_ref }}
+
+      - name: Smoke-test credential forwarding
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,mode=1777 \
+            --env HOME=/tmp \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/tests/smoke_patched_image.py,dst=/tmp/smoke_patched_image.py,readonly" \
+            --entrypoint /app/.venv/bin/python \
+            "${{ steps.image.outputs.image_ref }}" \
+            /tmp/smoke_patched_image.py
+
+      - name: Scan image
+        run: >-
+          trivy image --scanners vuln --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN
+          --timeout 10m --parallel 1 --exit-code 0
+          "${{ steps.image.outputs.image_ref }}"
+
+      - name: Publish immutable image
+        id: publish
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.image_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE_REF"
+          digest="$(docker buildx imagetools inspect "$IMAGE_REF" | awk '$1 == "Digest:" { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Could not resolve immutable digest for $IMAGE_REF" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign image digest
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/home-ops/litellm@${DIGEST}"
+
+      - name: Report published image
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          IMAGE_REF: ${{ steps.image.outputs.image_ref }}
+        run: |
+          {
+            echo '## Published LiteLLM image'
+            echo
+            echo "- Tag: ${IMAGE_REF}"
+            echo "- Digest: ghcr.io/home-ops/litellm@${DIGEST}"
+            echo
+            echo 'Pin the tag and digest in the Flux deployment.'
+            echo 'Set the GHCR package visibility to public after the first publish.'
+          } >> "$GITHUB_STEP_SUMMARY"

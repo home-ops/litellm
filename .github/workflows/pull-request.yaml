@@ -1,0 +1,78 @@
+# yamllint disable rule:line-length
+name: Build and test pull request image
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - Dockerfile
+      - README.md
+      - renovate.json
+      - scripts/**
+      - tests/**
+      - .github/workflows/**
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - README.md
+      - renovate.json
+      - scripts/**
+      - tests/**
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run patcher tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: home-ops/litellm:pull-request
+
+      - name: Verify runtime identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker run --rm --entrypoint id home-ops/litellm:pull-request -u)" = 65534
+          test "$(docker run --rm --entrypoint id home-ops/litellm:pull-request -g)" = 65534
+
+      - name: Smoke-test credential forwarding
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,mode=1777 \
+            --env HOME=/tmp \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/tests/smoke_patched_image.py,dst=/tmp/smoke_patched_image.py,readonly" \
+            --entrypoint /app/.venv/bin/python \
+            home-ops/litellm:pull-request \
+            /tmp/smoke_patched_image.py
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+
+      - name: Scan image
+        run: >-
+          trivy image --scanners vuln --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN
+          --timeout 10m --parallel 1 --exit-code 0 home-ops/litellm:pull-request
